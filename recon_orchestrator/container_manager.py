@@ -7,7 +7,7 @@ import os
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import AsyncGenerator, Optional
 
 import docker
@@ -101,6 +101,27 @@ class ContainerManager:
         safe_id = re.sub(r'[^a-zA-Z0-9_.-]', '_', project_id)
         return f"redamon-recon-{safe_id}"
 
+    @staticmethod
+    def _sibling_host_path(path: str, sibling: str) -> str:
+        """Return a sibling host path without treating Windows drive paths as relative."""
+        if re.match(r"^[A-Za-z]:[\\/]", path) or path.startswith("\\\\"):
+            return str(PureWindowsPath(path).parent / sibling)
+        return str(Path(path).parent / sibling)
+
+    def _format_recon_job_id(self, prefix: str, started_at: datetime, unique_value: str) -> str:
+        """Format graph job metadata ID for recon containers."""
+        started_utc = started_at.astimezone(timezone.utc)
+        stamp = started_utc.strftime("%Y%m%dT%H%M%SZ")
+        suffix = "".join(ch for ch in unique_value if ch.isalnum())[:8]
+        if not suffix:
+            suffix = uuid.uuid4().hex[:8]
+        return f"{prefix}-{stamp}-{suffix}"
+
+    def _format_recon_job_started_at(self, started_at: datetime) -> str:
+        """Format graph job start time as UTC ISO-8601 without microseconds."""
+        started_utc = started_at.astimezone(timezone.utc).replace(microsecond=0)
+        return started_utc.isoformat().replace("+00:00", "Z")
+
     async def get_status(self, project_id: str) -> ReconState:
         """Get current status of a recon process"""
         if project_id in self.running_states:
@@ -168,6 +189,7 @@ class ContainerManager:
         webapp_api_url: str,
         recon_path: str,
         custom_templates_path: str = "",
+        delete_graph: bool = False,
     ) -> ReconState:
         """Start a recon container for a project"""
 
@@ -196,6 +218,9 @@ class ContainerManager:
             started_at=datetime.now(timezone.utc),
         )
         self.running_states[project_id] = state
+        job_unique = uuid.uuid4().hex
+        recon_job_id = self._format_recon_job_id("full", state.started_at, job_unique)
+        recon_job_started_at = self._format_recon_job_started_at(state.started_at)
 
         try:
             # Ensure recon image exists
@@ -221,6 +246,9 @@ class ContainerManager:
                     "USER_ID": user_id,
                     "WEBAPP_API_URL": webapp_api_url,
                     "UPDATE_GRAPH_DB": "true",
+                    "RECON_DELETE_GRAPH": "true" if delete_graph else "false",
+                    "RECON_JOB_ID": recon_job_id,
+                    "RECON_JOB_STARTED_AT": recon_job_started_at,
                     # HOST_RECON_OUTPUT_PATH: Required for nested Docker containers (naabu, httpx, etc.)
                     # These run as sibling containers and need host paths for volume mounts
                     "HOST_RECON_OUTPUT_PATH": f"{recon_path}/output",
@@ -240,7 +268,7 @@ class ContainerManager:
                     # Note: rw needed because output/data are subdirectories
                     f"{recon_path}": {"bind": "/app/recon", "mode": "rw"},
                     # Mount graph_db module
-                    f"{Path(recon_path).parent}/graph_db": {"bind": "/app/graph_db", "mode": "ro"},
+                    self._sibling_host_path(recon_path, "graph_db"): {"bind": "/app/graph_db", "mode": "ro"},
                     # Mount /tmp for Docker-in-Docker temp files (avoids spaces in paths)
                     "/tmp/redamon": {"bind": "/tmp/redamon", "mode": "rw"},
                     # JS Recon shared volumes with webapp
@@ -707,6 +735,8 @@ class ContainerManager:
             started_at=datetime.now(timezone.utc),
         )
         self.partial_recon_states.setdefault(project_id, {})[run_id] = state
+        recon_job_id = self._format_recon_job_id("partial", state.started_at, run_id)
+        recon_job_started_at = self._format_recon_job_started_at(state.started_at)
 
         try:
             # Ensure recon image exists
@@ -738,6 +768,8 @@ class ContainerManager:
                     "PARTIAL_RECON_CONFIG": f"/tmp/redamon/partial_{project_id}_{run_id}.json",
                     "PARTIAL_RECON_RUN_ID": run_id,
                     "UPDATE_GRAPH_DB": "true",
+                    "RECON_JOB_ID": recon_job_id,
+                    "RECON_JOB_STARTED_AT": recon_job_started_at,
                     "HOST_RECON_OUTPUT_PATH": f"{recon_path}/output",
                     # Required for nuclei custom-template support: build_nuclei_command
                     # uses this env var to bind-mount mcp/nuclei-templates into the
@@ -754,7 +786,7 @@ class ContainerManager:
                 volumes={
                     "/var/run/docker.sock": {"bind": "/var/run/docker.sock", "mode": "rw"},
                     f"{recon_path}": {"bind": "/app/recon", "mode": "rw"},
-                    f"{Path(recon_path).parent}/graph_db": {"bind": "/app/graph_db", "mode": "ro"},
+                    self._sibling_host_path(recon_path, "graph_db"): {"bind": "/app/graph_db", "mode": "ro"},
                     "/tmp/redamon": {"bind": "/tmp/redamon", "mode": "rw"},
                     # JS Recon shared volumes with webapp (uploaded files + custom patterns)
                     "redamon_js_recon_uploads": {"bind": "/data/js-recon-uploads", "mode": "ro"},
@@ -1082,7 +1114,7 @@ class ContainerManager:
                     # GVM scan output (read-write, for saving results)
                     f"{gvm_scan_path}/output": {"bind": "/app/gvm_scan/output", "mode": "rw"},
                     # Mount graph_db module for Neo4j updates
-                    f"{Path(recon_path).parent}/graph_db": {"bind": "/app/graph_db", "mode": "ro"},
+                    self._sibling_host_path(recon_path, "graph_db"): {"bind": "/app/graph_db", "mode": "ro"},
                     # Mount gvm_scan source for development (no rebuild needed)
                     f"{gvm_scan_path}": {"bind": "/app/gvm_scan", "mode": "rw"},
                 },
@@ -1464,7 +1496,7 @@ class ContainerManager:
                     # Mount github_secret_hunt source for development (no rebuild needed)
                     f"{github_hunt_path}": {"bind": "/app/github_secret_hunt", "mode": "rw"},
                     # Mount graph_db module for Neo4j integration
-                    f"{Path(github_hunt_path).parent}/graph_db": {"bind": "/app/graph_db", "mode": "ro"},
+                    self._sibling_host_path(github_hunt_path, "graph_db"): {"bind": "/app/graph_db", "mode": "ro"},
                 },
                 command="python github_secret_hunt/main.py",
             )
@@ -1838,7 +1870,7 @@ class ContainerManager:
                     # Mount trufflehog_scan source for development (no rebuild needed)
                     f"{trufflehog_path}": {"bind": "/app/trufflehog_scan", "mode": "rw"},
                     # Mount graph_db module for Neo4j integration
-                    f"{Path(trufflehog_path).parent}/graph_db": {"bind": "/app/graph_db", "mode": "ro"},
+                    self._sibling_host_path(trufflehog_path, "graph_db"): {"bind": "/app/graph_db", "mode": "ro"},
                 },
                 command="python trufflehog_scan/main.py",
             )
